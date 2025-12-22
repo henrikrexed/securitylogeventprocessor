@@ -99,6 +99,6 @@ CMD ["--config=/etc/otelcol/config.yaml"]
 # Labels
 LABEL maintainer="security-event-processor-team"
 LABEL description="OpenTelemetry Collector with Security Event Processor"
-LABEL version="0.16"
+LABEL version="0.17"
 LABEL collector.version="0.142.0"
 
