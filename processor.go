@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -277,18 +278,37 @@ func (p *securityEventProcessor) processLogs(ctx context.Context, ld plog.Logs) 
 }
 
 // isOpenReportsLog performs a quick check to determine if a log record matches OpenReports format
+// k8sobjects receiver puts Report CRD data in the log body as a Map, so we check both body and attributes
 func isOpenReportsLog(logRecord *plog.LogRecord) bool {
 	attrs := logRecord.Attributes()
+	body := logRecord.Body()
+
+	// Try to get kind and apiVersion from body Map first (k8sobjects receiver format)
+	var kindVal pcommon.Value
+	var apiVersionVal pcommon.Value
+	var kindExists, apiVersionExists bool
+
+	if body.Type() == pcommon.ValueTypeMap {
+		bodyMap := body.Map()
+		kindVal, kindExists = bodyMap.Get("kind")
+		apiVersionVal, apiVersionExists = bodyMap.Get("apiVersion")
+	}
+
+	// Fall back to attributes if not found in body
+	if !kindExists {
+		kindVal, kindExists = attrs.Get("kind")
+	}
+	if !apiVersionExists {
+		apiVersionVal, apiVersionExists = attrs.Get("apiVersion")
+	}
 
 	// Check kind field
-	kindVal, exists := attrs.Get("kind")
-	if !exists || kindVal.AsString() != "Report" {
+	if !kindExists || kindVal.AsString() != "Report" {
 		return false
 	}
 
 	// Check apiVersion field
-	apiVersionVal, exists := attrs.Get("apiVersion")
-	if !exists || apiVersionVal.AsString() != "openreports.io/v1alpha1" {
+	if !apiVersionExists || apiVersionVal.AsString() != "openreports.io/v1alpha1" {
 		return false
 	}
 

@@ -666,3 +666,149 @@ func TestProcessLogRecord_TimestampMapping(t *testing.T) {
 	assert.NotEmpty(t, createdTime)
 	assert.Contains(t, createdTime.(string), "2025-09-19") // Approximate date check
 }
+
+func TestProcessLogRecord_Deduplication_FirstTimeAllResults(t *testing.T) {
+	processor, err := NewProcessor(zaptest.NewLogger(t), &Config{Enabled: true})
+	require.NoError(t, err)
+
+	logRecord := plog.NewLogRecord()
+	attrs := logRecord.Attributes()
+	attrs.PutStr("kind", "Report")
+	attrs.PutStr("apiVersion", "openreports.io/v1alpha1")
+	attrs.PutStr("scope.name", "test-pod")
+	attrs.PutStr("scope.namespace", "test-namespace")
+	attrs.PutStr("scope.kind", "Pod")
+	attrs.PutStr("scope.uid", "test-uid-123")
+
+	// Add 3 results
+	resultsSlice := attrs.PutEmptySlice("results")
+	result1 := resultsSlice.AppendEmpty()
+	result1.SetStr(`{"source": "kyverno", "timestamp": {"seconds": 1758264662, "nanos": 0}, "message": "Policy check 1", "policy": "policy1", "result": "fail", "rule": "rule1", "scored": true}`)
+
+	result2 := resultsSlice.AppendEmpty()
+	result2.SetStr(`{"source": "kyverno", "timestamp": {"seconds": 1758264663, "nanos": 0}, "message": "Policy check 2", "policy": "policy2", "result": "fail", "rule": "rule2", "scored": true}`)
+
+	result3 := resultsSlice.AppendEmpty()
+	result3.SetStr(`{"source": "kyverno", "timestamp": {"seconds": 1758264664, "nanos": 0}, "message": "Policy check 3", "policy": "policy3", "result": "fail", "rule": "rule3", "scored": true}`)
+
+	resource := pcommon.NewResource()
+	scopeLogs := plog.NewScopeLogs()
+
+	// First call - should process all 3 results
+	records, err := processor.ProcessLogRecord(context.Background(), &logRecord, resource, scopeLogs)
+	assert.NoError(t, err)
+	require.NotNil(t, records)
+	assert.Len(t, records, 3, "First time should process all results")
+}
+
+func TestProcessLogRecord_Deduplication_SubsequentTimeOnlyLatest(t *testing.T) {
+	processor, err := NewProcessor(zaptest.NewLogger(t), &Config{Enabled: true})
+	require.NoError(t, err)
+
+	// First call with 2 results
+	logRecord1 := plog.NewLogRecord()
+	attrs1 := logRecord1.Attributes()
+	attrs1.PutStr("kind", "Report")
+	attrs1.PutStr("apiVersion", "openreports.io/v1alpha1")
+	attrs1.PutStr("scope.name", "test-pod")
+	attrs1.PutStr("scope.namespace", "test-namespace")
+	attrs1.PutStr("scope.kind", "Pod")
+	attrs1.PutStr("scope.uid", "test-uid-123")
+
+	resultsSlice1 := attrs1.PutEmptySlice("results")
+	result1 := resultsSlice1.AppendEmpty()
+	result1.SetStr(`{"source": "kyverno", "timestamp": {"seconds": 1758264662, "nanos": 0}, "message": "Policy check 1", "policy": "policy1", "result": "fail", "rule": "rule1", "scored": true}`)
+
+	result2 := resultsSlice1.AppendEmpty()
+	result2.SetStr(`{"source": "kyverno", "timestamp": {"seconds": 1758264663, "nanos": 0}, "message": "Policy check 2", "policy": "policy2", "result": "fail", "rule": "rule2", "scored": true}`)
+
+	resource := pcommon.NewResource()
+	scopeLogs := plog.NewScopeLogs()
+
+	// First call - should process all 2 results
+	records1, err := processor.ProcessLogRecord(context.Background(), &logRecord1, resource, scopeLogs)
+	assert.NoError(t, err)
+	require.NotNil(t, records1)
+	assert.Len(t, records1, 2, "First time should process all results")
+
+	// Second call with same 2 results + 1 new result (total 3)
+	logRecord2 := plog.NewLogRecord()
+	attrs2 := logRecord2.Attributes()
+	attrs2.PutStr("kind", "Report")
+	attrs2.PutStr("apiVersion", "openreports.io/v1alpha1")
+	attrs2.PutStr("scope.name", "test-pod")
+	attrs2.PutStr("scope.namespace", "test-namespace")
+	attrs2.PutStr("scope.kind", "Pod")
+	attrs2.PutStr("scope.uid", "test-uid-123")
+
+	resultsSlice2 := attrs2.PutEmptySlice("results")
+	// Same first result
+	result1Again := resultsSlice2.AppendEmpty()
+	result1Again.SetStr(`{"source": "kyverno", "timestamp": {"seconds": 1758264662, "nanos": 0}, "message": "Policy check 1", "policy": "policy1", "result": "fail", "rule": "rule1", "scored": true}`)
+
+	// Same second result
+	result2Again := resultsSlice2.AppendEmpty()
+	result2Again.SetStr(`{"source": "kyverno", "timestamp": {"seconds": 1758264663, "nanos": 0}, "message": "Policy check 2", "policy": "policy2", "result": "fail", "rule": "rule2", "scored": true}`)
+
+	// New third result (latest)
+	result3New := resultsSlice2.AppendEmpty()
+	result3New.SetStr(`{"source": "kyverno", "timestamp": {"seconds": 1758264664, "nanos": 0}, "message": "Policy check 3", "policy": "policy3", "result": "fail", "rule": "rule3", "scored": true}`)
+
+	// Second call - should only process the latest (3rd) result
+	records2, err := processor.ProcessLogRecord(context.Background(), &logRecord2, resource, scopeLogs)
+	assert.NoError(t, err)
+	require.NotNil(t, records2)
+	assert.Len(t, records2, 1, "Subsequent time should only process latest result")
+
+	// Verify it's the new result
+	eventAttrs := records2[0].Attributes()
+	assert.Equal(t, "policy3", eventAttrs.AsRaw()["compliance.requirements"])
+	assert.Equal(t, "rule3", eventAttrs.AsRaw()["compliance.control"])
+}
+
+func TestProcessLogRecord_Deduplication_DifferentPods(t *testing.T) {
+	processor, err := NewProcessor(zaptest.NewLogger(t), &Config{Enabled: true})
+	require.NoError(t, err)
+
+	// Process results for pod 1
+	logRecord1 := plog.NewLogRecord()
+	attrs1 := logRecord1.Attributes()
+	attrs1.PutStr("kind", "Report")
+	attrs1.PutStr("apiVersion", "openreports.io/v1alpha1")
+	attrs1.PutStr("scope.name", "pod-1")
+	attrs1.PutStr("scope.namespace", "test-namespace")
+	attrs1.PutStr("scope.kind", "Pod")
+	attrs1.PutStr("scope.uid", "pod-1-uid")
+
+	resultsSlice1 := attrs1.PutEmptySlice("results")
+	result1 := resultsSlice1.AppendEmpty()
+	result1.SetStr(`{"source": "kyverno", "timestamp": {"seconds": 1758264662, "nanos": 0}, "message": "Policy check", "policy": "policy1", "result": "fail", "rule": "rule1", "scored": true}`)
+
+	resource := pcommon.NewResource()
+	scopeLogs := plog.NewScopeLogs()
+
+	records1, err := processor.ProcessLogRecord(context.Background(), &logRecord1, resource, scopeLogs)
+	assert.NoError(t, err)
+	require.NotNil(t, records1)
+	assert.Len(t, records1, 1, "Should process result for pod 1")
+
+	// Process results for pod 2 (different pod)
+	logRecord2 := plog.NewLogRecord()
+	attrs2 := logRecord2.Attributes()
+	attrs2.PutStr("kind", "Report")
+	attrs2.PutStr("apiVersion", "openreports.io/v1alpha1")
+	attrs2.PutStr("scope.name", "pod-2")
+	attrs2.PutStr("scope.namespace", "test-namespace")
+	attrs2.PutStr("scope.kind", "Pod")
+	attrs2.PutStr("scope.uid", "pod-2-uid")
+
+	resultsSlice2 := attrs2.PutEmptySlice("results")
+	result2 := resultsSlice2.AppendEmpty()
+	result2.SetStr(`{"source": "kyverno", "timestamp": {"seconds": 1758264662, "nanos": 0}, "message": "Policy check", "policy": "policy1", "result": "fail", "rule": "rule1", "scored": true}`)
+
+	// Should process all results for pod 2 (first time for this pod)
+	records2, err := processor.ProcessLogRecord(context.Background(), &logRecord2, resource, scopeLogs)
+	assert.NoError(t, err)
+	require.NotNil(t, records2)
+	assert.Len(t, records2, 1, "Should process result for pod 2 (first time for this pod)")
+}

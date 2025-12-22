@@ -1,7 +1,7 @@
 # Multi-stage Dockerfile for OpenTelemetry Collector with Security Event Processor
 # This Dockerfile creates a minimal, secure image for production use
 
-# Build stage
+# Build stage 
 FROM golang:1.24-alpine AS builder
 
 # Install build dependencies
@@ -19,23 +19,21 @@ WORKDIR /app
 COPY . .
 
 # Build the collector using OCB
-# OCB will handle dependency management, so we don't need go mod download here
-RUN go install go.opentelemetry.io/collector/cmd/builder@v0.139.0
+# First install OCB for the host architecture (needed to run it)
+RUN go install go.opentelemetry.io/collector/cmd/builder@v0.142.0 
 RUN mv $(go env GOPATH)/bin/builder $(go env GOPATH)/bin/ocb
+
+# Now set environment for cross-compilation to amd64
+ENV GOARCH=amd64
+ENV GOOS=linux
+ENV CGO_ENABLED=0
 
 # Initialize the local module to ensure Go can resolve it
 # This helps OCB find the local module when processing the replace directive
 RUN go mod download || true
 
 # Run OCB with the manifest (with verbose output for debugging)
-# First, generate code without compiling to inspect what's generated
-RUN ocb --config ocb/manifest.yaml  --verbose || true
-
-# Show generated files for debugging
-RUN ls -la dist/ || true
-RUN find dist/ -name "*.go" -type f | head -20 || true
-
-# Now try to compile (this will show the actual error)
+# OCB will use GOARCH and GOOS to build for the target platform
 RUN ocb --config ocb/manifest.yaml --verbose
 
 # Runtime stage
@@ -101,6 +99,6 @@ CMD ["--config=/etc/otelcol/config.yaml"]
 # Labels
 LABEL maintainer="security-event-processor-team"
 LABEL description="OpenTelemetry Collector with Security Event Processor"
-LABEL version="0.1.0"
-LABEL collector.version="0.139.0"
+LABEL version="0.16"
+LABEL collector.version="0.142.0"
 
